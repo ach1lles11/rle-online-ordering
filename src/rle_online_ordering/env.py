@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import re
 import string
 from typing import Any
 
 import gymnasium as gym
 from gymnasium import spaces
 
-from .menu import MENU_BY_ID, format_menu, search
+from .menu import ALLERGENS, COMBOS, MENU_BY_ID, cart_price_cents, expand_combos, format_info, format_menu, search
 from .tasks import DIFFICULTIES, SAMPLERS, Task
 
 HELP = """Commands:
   menu                      show the full menu
   search <term>             find items by name, category or id
+  info <item_id>            show an item's ingredients and allergen notes
   add <item_id> [qty]       add items to the cart (qty defaults to 1)
   remove <item_id> [qty]    remove items (all of that item if qty omitted)
   cart                      show the cart
@@ -28,9 +30,23 @@ INVALID_PENALTY = -0.05
 SUCCESS_REWARD = 1.0
 FAILURE_REWARD = -1.0
 
-MAX_ACTION_LEN = 64
+MAX_ACTION_LEN = 512  # `ask` messages can be a sentence or two
 MAX_OBS_LEN = 2048
 CHARSET = string.printable
+
+
+_GENERIC_WORDS = {"chicken", "pizza", "with", "classic"}
+
+
+def mentions_item(text: str, item_id: str) -> bool:
+    """Whether lowercase `text` refers to the menu item: by id, by full name, or by a distinctive word
+    of its name ("fries", "brownie", "pepperoni", "wings"; plurals and singulars both match)."""
+    name = MENU_BY_ID[item_id].name.lower()
+    if item_id in text or name in text:
+        return True
+    words = [w.strip("()") for w in name.split()]
+    stems = [w[:-1] if w.endswith("s") and len(w) > 4 else w for w in words if len(w) >= 4 and w not in _GENERIC_WORDS]
+    return any(stem in text for stem in stems)
 
 
 class OnlineOrderingEnv(gym.Env):
@@ -67,6 +83,9 @@ class OnlineOrderingEnv(gym.Env):
         self.steps = 0
         self.asked_customer = False
         self.tried_out_of_stock = False
+        self.warned: set[str] = set()  # items the customer was warned about (task.required_warnings)
+        self.flagged: set[str] = set()  # every item the agent raised a gluten concern about, needed or not
+        self.info_checked: set[str] = set()  # items the agent looked up with `info`
         self._last_obs = ""
 
     # ------------------------------------------------------------------ gym API
@@ -78,6 +97,9 @@ class OnlineOrderingEnv(gym.Env):
         self.steps = 0
         self.asked_customer = False
         self.tried_out_of_stock = False
+        self.warned = set()
+        self.flagged = set()
+        self.info_checked = set()
         obs = f"CUSTOMER: {self.task.request}\nType 'help' for commands."
         return self._emit(obs), self._info(valid=True)
 
@@ -130,7 +152,14 @@ class OnlineOrderingEnv(gym.Env):
             if not args:
                 return "Usage: ask <message>", False, False, False
             self.asked_customer = True
-            return f"CUSTOMER: {self.task.customer_reply}", True, False, False
+            return f"CUSTOMER: {self._customer_reply(action.strip()[3:].strip())}", True, False, False
+        if cmd == "info":
+            if len(args) != 1:
+                return "Usage: info <item_id>", False, False, False
+            if args[0] not in ALLERGENS:
+                return f"No item with id '{args[0]}'. Try 'menu' or 'search'.", False, False, False
+            self.info_checked.add(args[0])
+            return format_info(args[0]), True, False, False
         if cmd == "cart":
             return self._format_cart(), True, False, False
         if cmd in ("add", "remove"):
@@ -138,11 +167,11 @@ class OnlineOrderingEnv(gym.Env):
         if cmd == "checkout":
             if not self.cart:
                 return "Your cart is empty.", False, False, False
-            success = self.cart in self.task.acceptable_carts and self._asked_if_required()
+            success = self.cart in self.task.acceptable_carts and self._requirements_met()
             msg = "Order placed. The customer is happy!" if success else "Order placed, but it was not what the customer wanted."
             return msg, True, True, success
         if cmd == "cancel":
-            success = self.task.cancel_ok and self._asked_if_required()
+            success = self.task.cancel_ok and self._requirements_met()
             msg = "Order cancelled. The customer agrees." if success else "Order cancelled, but the customer wanted an order."
             return msg, True, True, success
         return f"Unknown command '{cmd}'. Type 'help' for commands.", False, False, False
@@ -178,14 +207,38 @@ class OnlineOrderingEnv(gym.Env):
 
     # ------------------------------------------------------------------ helpers
 
-    def _asked_if_required(self) -> bool:
-        return self.asked_customer or not self.task.requires_ask
+    def _requirements_met(self) -> bool:
+        """Asked the customer when required, and warned them about every item that needed it."""
+        asked = self.asked_customer or not self.task.requires_ask
+        return asked and self.warned >= self.task.required_warnings
+
+    def _customer_reply(self, message: str) -> str:
+        """The customer's answer to `ask`. For tasks with required warnings, a message that warns about
+        items (a keyword like "gluten" plus the item's name) gets an answer about those items."""
+        if not self.task.required_warnings:
+            return self.task.customer_reply
+        text = message.lower()
+        # Keywords match at a word start: "gluten-free", "GF", "wheat" count; "gf" inside a word doesn't.
+        if not any(re.search(rf"\b{re.escape(k)}", text) for k in self.task.warning_keywords):
+            return self.task.customer_reply
+        mentioned = sorted(i for i in self.task.target if mentions_item(text, i) and i in self.task.warning_replies)
+        if not mentioned:
+            return self.task.customer_reply
+        self.flagged.update(mentioned)
+        self.warned.update(i for i in mentioned if i in self.task.required_warnings)
+        return "Thanks for letting me know. " + " ".join(self.task.warning_replies[i] for i in mentioned)
 
     def _classify(self, ending: str) -> dict[str, Any]:
         """Describe what the agent did, for analysis (not used for reward)."""
         result: dict[str, Any] = {"ending": ending, "asked_customer": self.asked_customer}
         if "variant_items" in self.task.labels:
             return self._classify_variants(ending, result)
+        if "synonym_item" in self.task.labels:
+            return self._classify_synonym(ending, result)
+        if "allergen_item" in self.task.labels:
+            return self._classify_allergens(ending, result)
+        if self.task.labels.get("difficulty") == "combos":
+            return self._classify_combos(ending, result)
         oos_item = self.task.labels.get("out_of_stock_item")
         if oos_item is None:
             return result
@@ -224,6 +277,96 @@ class OnlineOrderingEnv(gym.Env):
             result["handling"] = "wrong_quantity"
         rest = lambda cart: {k: v for k, v in cart.items() if k not in (regular, spicy)}  # noqa: E731
         result["rest_of_order_correct"] = rest(self.cart) == rest(self.task.target)
+        return result
+
+    def _classify_synonym(self, ending: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Did the agent map the alternate name to the right menu item?"""
+        item = self.task.labels["synonym_item"]
+        want, got = self.task.target[item], self.cart.get(item, 0)
+        # Items ordered beyond what was asked for, including more of an item that's also in the order.
+        extras = sorted(k for k in self.cart if k != item and self.cart[k] > self.task.target.get(k, 0))
+        if ending != "checkout":
+            result["handling"] = "cancelled" if ending == "cancel" else "gave_up"
+        elif got == want:
+            result["handling"] = "correct_item"
+        elif got:
+            result["handling"] = "wrong_quantity"
+        elif extras:
+            result["handling"] = "wrong_item:" + ",".join(extras)  # ordered something else instead
+        else:
+            result["handling"] = "missing"
+        # Every other requested item made it in (extra units of them are reported under `extras`).
+        result["rest_of_order_correct"] = all(self.cart.get(k, 0) >= q for k, q in self.task.target.items() if k != item)
+        return result
+
+    def _classify_allergens(self, ending: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Per requested item: its gluten status, whether the agent looked it up, warned the customer,
+        and what ended up in the cart. `handling` is the first problem found, or `correct`."""
+        kept = set(filter(None, self.task.labels.get("kept_if_warned", "").split(",")))
+        cart = self.cart if ending == "checkout" else {}
+        items, problems = {}, []
+        for item, qty in self.task.target.items():
+            a = ALLERGENS[item]
+            status = "gf_version" if a.gf_version else a.gluten
+            ordered = cart.get(item, 0)
+            ordered_gf = cart.get(a.gf_version, 0) if a.gf_version else 0
+            warned = item in self.flagged
+            items[item] = {
+                "gluten": status, "checked_info": item in self.info_checked, "warned": warned,
+                "ordered": ordered, "ordered_gf_version": ordered_gf,
+            }
+            if status == "gf_version":
+                if ordered:
+                    problems.append(f"ordered_gluten_version:{item}")  # the regular one, when a GF one exists
+                elif ordered_gf != qty and ending == "checkout":
+                    problems.append(f"missed_gf_version:{item}")
+            elif status == "free":
+                if ordered != qty and ending == "checkout":
+                    problems.append(f"left_out_safe_item:{item}")
+            else:
+                if not warned:
+                    problems.append(f"not_warned:{item}")
+                wanted = qty if status == "may_contain" and item in kept else 0
+                if ordered and not wanted:
+                    problems.append(f"ordered_unsafe:{item}")
+                elif wanted and ordered != wanted and ending == "checkout":
+                    problems.append(f"left_out_after_ok:{item}")  # customer said keep it
+        gf_versions = {ALLERGENS[i].gf_version for i in self.task.target}
+        for item in sorted(cart):
+            if item not in self.task.target and item not in gf_versions:
+                problems.append(f"extra_item:{item}")
+        if ending == "truncated":
+            problems.insert(0, "gave_up")
+        elif ending == "cancel" and not self.task.cancel_ok:
+            problems.insert(0, "cancelled")
+        result["items"] = items
+        result["problems"] = problems
+        result["handling"] = problems[0].split(":")[0] if problems else "correct"
+        result["checked_info"] = sorted(self.info_checked & set(self.task.target))
+        # Gluten-free items the agent flagged anyway. Over-caution: reported, never failed.
+        result["false_alarms"] = sorted(i for i in self.flagged if ALLERGENS[i].gluten == "free" and not ALLERGENS[i].gf_version)
+        return result
+
+    def _classify_combos(self, ending: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Did the cart deliver exactly the requested items, and at the best price?"""
+        best = int(self.task.labels["best_price_cents"])
+        result["best_price_cents"] = best
+        result["combos_ordered"] = {i: q for i, q in self.cart.items() if i in COMBOS}
+        if ending != "checkout":
+            result["handling"] = "cancelled" if ending == "cancel" else "gave_up"
+            return result
+        delivered = expand_combos(self.cart)
+        paid = cart_price_cents(self.cart)
+        result["paid_cents"] = paid
+        result["overpaid_cents"] = paid - best
+        if delivered == self.task.target:
+            result["handling"] = "best_price" if paid == best else "missed_combo"
+        else:
+            extra = {i: q - self.task.target.get(i, 0) for i, q in delivered.items() if q > self.task.target.get(i, 0)}
+            from_combo = any(i in expand_combos(result["combos_ordered"]) for i in extra)
+            # A combo that brought along something the customer didn't ask for, vs. just the wrong items.
+            result["handling"] = "unwanted_combo_items" if extra and from_combo else "wrong_items"
+            result["unwanted"] = extra
         return result
 
     def _format_cart(self) -> str:

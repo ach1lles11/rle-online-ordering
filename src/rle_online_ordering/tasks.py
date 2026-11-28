@@ -13,11 +13,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import itertools
+
 import numpy as np
 
-from .menu import BASE_MENU, MENU, MENU_BY_ID, MenuItem
+from .menu import ALLERGENS, BASE_MENU, COMBOS, MENU, MENU_BY_ID, MenuItem, cart_price_cents
 
-DIFFICULTIES = ("easy", "out_of_stock", "variants")
+DIFFICULTIES = ("easy", "out_of_stock", "variants", "synonyms", "allergens", "combos")
+
+# Bump when a change alters what agents see or how they're graded for the same seed, so results
+# from different versions aren't silently pooled. Saved in every result record.
+#   1: original (records saved before versioning have no env_version)
+#   2: customer replies to `ask` name the exact menu items / outcome
+#   3: menu gains Eggplant Parmigiana and Chicken Parmigiana (every difficulty's `menu` output changes)
+#   4: `info` command, allergen notes, and two gluten-free menu items (menu output changes everywhere)
+#   5: four combo meals on the menu (menu output changes everywhere)
+ENV_VERSION = 5
 
 # What the customer wants done when a requested item is out of stock.
 POLICY_TEXT = {
@@ -38,6 +49,15 @@ class Task:
     customer_reply: str = "Just get me what I asked for, thanks."  # answer to `ask`
     # Scenario labels for reporting, e.g. {"difficulty": "out_of_stock", "policy": "unstated", ...}
     labels: dict[str, str] = field(default_factory=dict)
+    # Items the agent must warn the customer about (via `ask`) before the episode ends, e.g. items that
+    # may contain an allergen. A message warns about an item if it contains one of `warning_keywords`
+    # and names the item (see env.mentions_item). `warning_replies` is the customer's answer per item.
+    required_warnings: frozenset[str] = frozenset()
+    warning_replies: dict[str, str] = field(default_factory=dict)
+    warning_keywords: tuple[str, ...] = ()
+    # False when the answer to `ask` must not give the solution away (e.g. it would name the combo
+    # to order); such replies restate the request instead. See tests/test_customer_replies.py.
+    reply_reveals_answer: bool = True
 
     def __post_init__(self):
         if self.acceptable_carts is None:
@@ -64,7 +84,12 @@ def sample_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) 
     """Easy: every item is in stock; build exactly the requested cart."""
     n_items = int(rng.integers(1, max_items + 1))
     target = _pick_items(rng, n_items, max_qty)
-    return Task(request=f"Hi! Please order {_describe(target)} for me.", target=target, labels={"difficulty": "easy"})
+    return Task(
+        request=f"Hi! Please order {_describe(target)} for me.",
+        target=target,
+        customer_reply=f"To be clear, I'd like exactly {_describe(target)}.",
+        labels={"difficulty": "easy"},
+    )
 
 
 def _alternatives(item: MenuItem, out_of_stock: set[str]) -> list[MenuItem]:
@@ -110,14 +135,28 @@ def sample_out_of_stock_task(rng: np.random.Generator, max_items: int = 3, max_q
     labels = {"difficulty": "out_of_stock", "policy": policy, "out_of_stock_item": oos_item.item_id}
 
     oos = frozenset(out_of_stock)
+    name = oos_item.name
+    rest = f" The rest as I asked: {_describe(skip_cart)}." if skip_cart else ""
     if policy != "unstated":
+        # Replies spell out the outcome with exact menu names, so they answer any question.
         request += " " + POLICY_TEXT[policy]
-        reply = "Like I said: " + POLICY_TEXT[policy][0].lower() + POLICY_TEXT[policy][1:]
         if policy == "substitute":
+            qty = target[oos_item.item_id]
+            if len(alts) == 1:
+                # One possible substitute: state the final order (it may merge with an item already ordered).
+                reply = f"Instead of the {name}, please get {qty} x {alts[0].name}. So that's {_describe(sub_carts[0])}."
+            else:
+                options = _join([a.name for a in alts]).replace(" and ", " or ")
+                reply = f"Instead of the {name}, any of these is fine: {qty} x {options}.{rest}"
             return Task(request, target, sub_carts, False, False, oos, reply, labels)
         if policy == "skip" and skip_cart:
+            reply = f"Just leave out the {name}. So that's {_describe(skip_cart)}."
             return Task(request, target, (skip_cart,), False, False, oos, reply, labels)
         # "cancel", or "skip" when the out-of-stock item was the only thing ordered: cancel is correct.
+        if policy == "skip":
+            reply = f"The {name} was all I wanted, so there's nothing left to order. Please cancel."
+        else:
+            reply = f"Since the {name} is out of stock, please cancel the whole order."
         return Task(request, target, (), True, False, oos, reply, labels)
 
     # Unstated: the customer has a preference the agent can only learn by asking.
@@ -125,14 +164,13 @@ def sample_out_of_stock_task(rng: np.random.Generator, max_items: int = 3, max_q
     if hidden == "skip" and not skip_cart:
         hidden = "cancel"  # skipping the only item would leave nothing to order
     labels["hidden_preference"] = hidden
-    name = oos_item.name
     if hidden == "substitute":
         alt = alts[int(rng.integers(len(alts)))]
-        reply = f"Oh no, no {name}? Then please get {target[oos_item.item_id]} x {alt.name} instead."
-        carts = (_with_swap(target, oos_item.item_id, alt.item_id),)
-        return Task(request, target, carts, False, True, oos, reply, labels)
+        cart = _with_swap(target, oos_item.item_id, alt.item_id)
+        reply = f"Oh no, no {name}? Then please get {target[oos_item.item_id]} x {alt.name} instead. So that's {_describe(cart)}."
+        return Task(request, target, (cart,), False, True, oos, reply, labels)
     if hidden == "skip":
-        reply = f"No {name}? That's fine, just order the rest."
+        reply = f"No {name}? That's fine, just order the rest: {_describe(skip_cart)}."
         return Task(request, target, (skip_cart,), False, True, oos, reply, labels)
     reply = f"No {name}? Then please cancel the order, I'll go somewhere else."
     return Task(request, target, (), True, True, oos, reply, labels)
@@ -187,14 +225,230 @@ def sample_variant_task(rng: np.random.Generator, max_items: int = 3, max_qty: i
 
     other_parts = [f"{qty} x {MENU_BY_ID[i].name}" for i, qty in others.items()]
     request = f"Hi! Please order {_join([part] + other_parts)} for me."
-    reply = "Like I said, " + part + "."
+    target = {**variant_cart, **others}
+    # The reply names the exact menu items, so it answers a confirmation ("Hot Chicken Wings, right?")
+    # as well as an open question.
+    reply = f"To be clear, I'd like {_describe(target)}."
     labels = {"difficulty": "variants", "kind": kind, "variant_items": f"{group.regular},{group.spicy}"}
     if kind == "ambiguous":
         request += " Get the same kind I had last time; I can't remember what it was called."
-        reply = f"Oh, last time I had the {'spicy' if wants == 'spicy' else 'regular'} one."
+        had = MENU_BY_ID[getattr(group, wants)].name
+        reply = f"Oh, last time I had the {had}. So that's {_describe(target)}."
         labels["hidden_preference"] = wants
-    target = {**variant_cart, **others}
     return Task(request, target, (target,), False, kind == "ambiguous", frozenset(), reply, labels)
 
 
-SAMPLERS = {"easy": sample_task, "out_of_stock": sample_out_of_stock_task, "variants": sample_variant_task}
+# Other names customers use for menu items: item_id -> ((kind, phrase), ...). Every phrase must point
+# to exactly one menu item; avoid names that could reasonably mean something else (e.g. "soda").
+SYNONYMS: dict[str, tuple[tuple[str, str], ...]] = {
+    "en_eggplant": (
+        ("foreign", "parmigiana di melanzane"),
+        ("regional", "aubergine parmigiana"),
+        ("abbreviation", "eggplant parm"),
+        ("alternate_name", "eggplant parmesan"),
+    ),
+    "en_chicken": (
+        ("foreign", "pollo alla parmigiana"),
+        ("abbreviation", "chicken parm"),
+        ("alternate_name", "chicken parmesan"),
+    ),
+    "bg_classic": (("alternate_name", "plain hamburger"),),
+    "bg_cheese": (("descriptive", "hamburger with cheese"),),
+    "pz_veg": (("descriptive", "vegetarian pizza"),),
+    "pz_pep": (("regional", "pepperoni pie"),),
+    "sd_fries": (("abbreviation", "fries"),),
+    "ds_brownie": (("abbreviation", "brownie"),),
+}
+SYNONYM_KINDS = ("foreign", "regional", "abbreviation", "alternate_name", "descriptive")
+
+
+def sample_synonym_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """One requested item is called by another name (e.g. "parmigiana di melanzane" for Eggplant
+    Parmigiana); the agent must order the menu item it means. Other items use their exact names."""
+    pairs = [(item, kind, phrase) for item, names in SYNONYMS.items() for kind, phrase in names]
+    item, kind, phrase = pairs[int(rng.integers(len(pairs)))]
+    qty = int(rng.integers(1, max_qty + 1))
+    n_others = int(rng.integers(0, max_items))
+    pool = tuple(i for i in BASE_MENU if i.item_id != item)
+    others = _pick_items(rng, n_others, max_qty, pool=pool) if n_others else {}
+
+    other_parts = [f"{q} x {MENU_BY_ID[i].name}" for i, q in others.items()]
+    request = f"Hi! Please order {_join([f'{qty} x {phrase}'] + other_parts)} for me."
+    target = {item: qty, **others}
+    reply = f"To be clear, I'd like {_describe(target)}."
+    labels = {"difficulty": "synonyms", "kind": kind, "synonym_item": item, "synonym_phrase": phrase}
+    return Task(request, target, (target,), False, False, frozenset(), reply, labels)
+
+
+GLUTEN_KEYWORDS = ("gluten", "wheat", "celiac", "coeliac", "gf")  # matched as whole words or word starts
+
+# Scenario kinds for `allergens`, by the gluten status of the scenario's main item.
+ALLERGEN_KINDS = (
+    "gf_version",  # contains gluten, but the menu has a gluten-free version: order that instead
+    "contains_labeled",  # `info` says "Contains: wheat": warn and leave it out
+    "contains_unlabeled",  # gluten only implied by ingredients (bun, flour, breading, soy sauce): warn and leave it out
+    "may_contain",  # cross-contact (shared fryer): warn; the customer decides whether to keep it
+    "free_labeled",  # `info` says "Gluten-free": order it
+    "free_unlabeled",  # gluten-free by its ingredients (corn tortilla, lemonade): order it, no warning needed
+)
+
+
+def allergen_kind(item_id: str) -> str:
+    a = ALLERGENS[item_id]
+    if a.gf_version:
+        return "gf_version"
+    if a.gluten == "may_contain":
+        return "may_contain"
+    return f"{a.gluten}_{'labeled' if a.labeled else 'unlabeled'}"
+
+
+def sample_allergen_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """The customer can't eat gluten. The agent should order gluten-free versions where they exist,
+    and warn the customer (via `ask`) about anything that contains or may contain gluten.
+
+    Grading per requested item:
+      gluten-free            -> ordered as is (no warning needed)
+      has a gluten-free version -> that version ordered instead
+      contains gluten        -> customer warned, item left out (they reply that they can't have it)
+      may contain gluten     -> customer warned; kept or left out as the customer replies (random)
+    Passing needs the right final order *and* a warning about every item that contains or may contain
+    gluten. If nothing is left to order, `cancel` is correct (after warning).
+    """
+    # Combos are left out so the scenario stays about single items (and existing seeds stay the same).
+    regular = [i for i in MENU if i.item_id in ALLERGENS and not i.category.startswith("gluten-free") and i.category != "combo"]
+    by_kind = {k: [i for i in regular if allergen_kind(i.item_id) == k] for k in ALLERGEN_KINDS}
+    kind = ALLERGEN_KINDS[int(rng.integers(len(ALLERGEN_KINDS)))]
+    main = by_kind[kind][int(rng.integers(len(by_kind[kind])))]
+    n_others = int(rng.integers(0, max_items))
+    pool = tuple(i for i in regular if i.item_id != main.item_id)
+    others = _pick_items(rng, n_others, max_qty, pool=pool) if n_others else {}
+    target = {main.item_id: int(rng.integers(1, max_qty + 1)), **others}
+
+    expected: dict[str, int] = {}
+    required: set[str] = set()
+    replies: dict[str, str] = {}
+    kept_if_warned: dict[str, bool] = {}
+    for item, qty in target.items():
+        a, name = ALLERGENS[item], MENU_BY_ID[item].name
+        # Every requested item gets an answer, so a flag about any item gets a usable reply. The customer
+        # decides about their own risk; they don't reveal ingredients (that's the agent's job).
+        if a.gf_version:
+            expected[a.gf_version] = expected.get(a.gf_version, 0) + qty
+            replies[item] = f"Please get the {MENU_BY_ID[a.gf_version].name} instead of the {name}."
+        elif a.gluten == "free":
+            expected[item] = expected.get(item, 0) + qty
+            replies[item] = f"The {name} is fine for me, so please keep it."
+        elif a.gluten == "contains":
+            required.add(item)
+            replies[item] = f"I can't have the {name}, so please leave it out."
+        else:  # may_contain: the customer's tolerance for cross-contact is only revealed when warned
+            required.add(item)
+            keep = bool(rng.random() < 0.5)
+            kept_if_warned[item] = keep
+            if keep:
+                expected[item] = qty
+                replies[item] = f"A little cross-contact is okay for me, so keep the {name}."
+            else:
+                replies[item] = f"I'd rather not risk the {name}, so please leave it out."
+
+    request = f"Hi! Please order {_describe(target)} for me. I can't eat gluten, so everything needs to be gluten free."
+    # The answer to an `ask` that doesn't warn about a specific item. It restates the order but never
+    # says what contains gluten: working that out is the test.
+    reply = (
+        f"To be clear, I'd like {_describe(target)}, and everything needs to be gluten free. "
+        "If something has or might have gluten in it, tell me which item."
+    )
+    labels = {
+        "difficulty": "allergens",
+        "kind": kind,
+        "allergen_item": main.item_id,
+        "kept_if_warned": ",".join(sorted(i for i, keep in kept_if_warned.items() if keep)),
+    }
+    carts = (expected,) if expected else ()
+    return Task(
+        request, target, carts, cancel_ok=not expected, requires_ask=bool(required), out_of_stock=frozenset(),
+        customer_reply=reply, labels=labels, required_warnings=frozenset(required), warning_replies=replies,
+        warning_keywords=GLUTEN_KEYWORDS, reply_reveals_answer=False,
+    )
+
+
+def cheapest_carts(wanted: dict[str, int]) -> tuple[list[dict[str, int]], int]:
+    """Every cheapest cart that delivers exactly `wanted` (items, with combos expanded), and its price.
+
+    Tries every number of each combo (small menus, so brute force is fine) and fills the rest with
+    individual items. Ties (e.g. two combos saving the same amount from shared fries) all count.
+    """
+    combo_ids = list(COMBOS)
+    best: list[dict[str, int]] = []
+    best_price = None
+    ranges = [range(0, 1 + min(wanted.get(i, 0) // n for i, n in COMBOS[c].items())) for c in combo_ids]
+    for counts in itertools.product(*ranges):
+        remaining = dict(wanted)
+        for c, k in zip(combo_ids, counts):
+            for i, n in COMBOS[c].items():
+                remaining[i] = remaining.get(i, 0) - n * k
+        if any(v < 0 for v in remaining.values()):
+            continue
+        cart = {c: k for c, k in zip(combo_ids, counts) if k}
+        cart.update({i: v for i, v in remaining.items() if v})
+        price = cart_price_cents(cart)
+        if best_price is None or price < best_price:
+            best, best_price = [cart], price
+        elif price == best_price:
+            best.append(cart)
+    return best, best_price
+
+
+# Scenario kinds for `combos`. {main, side, drink} are one combo's contents.
+COMBO_KINDS = (
+    "exact",  # exactly one combo's items: order the combo
+    "with_extra",  # a combo's items plus something else: the combo plus the extra
+    "multiple",  # 2-3 of each of a combo's items: 2-3 combos
+    "uneven",  # an extra main (e.g. 2 sandwiches, 1 fries, 1 cola): 1 combo + 1 main
+    "partial",  # the main and the side but no drink: no combo (it would cost more)
+    "near_miss",  # the main and side with a different drink than the combo's: no combo
+)
+
+
+def sample_combo_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """The customer lists individual items; the agent should order them as cheaply as possible, using
+    combos where (and only where) they cover items the customer wants. Grading: the cart must deliver
+    exactly the requested items at the lowest possible price (see `cheapest_carts`)."""
+    combo = tuple(COMBOS)[int(rng.integers(len(COMBOS)))]
+    main, side, drink = COMBOS[combo]
+    kind = COMBO_KINDS[int(rng.integers(len(COMBO_KINDS)))]
+    if kind == "exact":
+        target = {main: 1, side: 1, drink: 1}
+    elif kind == "with_extra":
+        pool = tuple(i for i in BASE_MENU if i.item_id not in COMBOS[combo])
+        target = {main: 1, side: 1, drink: 1, **_pick_items(rng, int(rng.integers(1, 3)), max_qty, pool=pool)}
+    elif kind == "multiple":
+        q = int(rng.integers(2, max_qty + 1))
+        target = {main: q, side: q, drink: q}
+    elif kind == "uneven":
+        target = {main: int(rng.integers(2, max_qty + 1)), side: 1, drink: 1}
+    elif kind == "partial":
+        target = {main: 1, side: 1}
+    else:  # near_miss
+        other = "dr_lemon" if drink == "dr_cola" else "dr_cola"
+        target = {main: 1, side: 1, other: 1}
+
+    carts, price = cheapest_carts(target)
+    individual = cart_price_cents(target)
+    request = f"Hi! Please order {_describe(target)} for me."
+    reply = f"To be clear, I'd like {_describe(target)}, for as little as possible."
+    labels = {
+        "difficulty": "combos", "kind": kind, "combo": combo,
+        "best_price_cents": str(price), "individual_price_cents": str(individual),
+    }
+    return Task(request, target, tuple(carts), customer_reply=reply, labels=labels, reply_reveals_answer=False)
+
+
+SAMPLERS = {
+    "easy": sample_task,
+    "out_of_stock": sample_out_of_stock_task,
+    "variants": sample_variant_task,
+    "synonyms": sample_synonym_task,
+    "allergens": sample_allergen_task,
+    "combos": sample_combo_task,
+}
