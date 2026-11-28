@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+dist/
+*.egg-info/
+
+# rle-eval --out transcripts (paid runs)
+results*.jsonl
+
+# Secrets (API keys). Commit .env.example instead.
+.env
