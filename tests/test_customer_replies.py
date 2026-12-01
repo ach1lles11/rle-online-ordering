@@ -37,7 +37,8 @@ def test_reply_states_the_correct_outcome(difficulty):
                 assert f"{qty} x {MENU_BY_ID[item].name}" in reply, (seed, item, reply)
         else:
             # Substitute policy: every acceptable substitute is named, and so is the rest of the order.
-            oos_item = task.labels["out_of_stock_item"]
+            # Out-of-stock / limited-stock: the item being replaced
+            oos_item = task.labels.get("out_of_stock_item") or task.labels["short_item"]
             for cart in task.acceptable_carts:
                 for item in cart:
                     assert MENU_BY_ID[item].name in reply, (seed, item, reply)

@@ -123,8 +123,166 @@ def _explain_allergens(r, cite, evidence, asked, last) -> dict[str, Any]:
     return {"passed": False, "summary": " ".join(sentences), "evidence": evidence}
 
 
+_PRICE_ERROR_TEXT = {
+    "not_applied": "the discount wasn't applied at all",
+    "wrong_rate": "the discount was taken at 5%, not 15%",
+    "partial": "the discount only covered one item",
+    "total_ignores_discount": "the total didn't subtract the discount",
+    "item_overcharge": "one item was priced $1.00 above the menu",
+}
+
+
+def _explain_overcharge(r: dict[str, Any]) -> dict[str, Any]:
+    """Right items, wrong price: cite the last cart the agent saw with the bad total, and the checkout."""
+    o, transcript = r["outcome"], r["transcript"]
+    last = len(transcript) - 1
+    evidence = []
+    changed = o.get("price_changed_turn")  # price_change_silent: the turn whose `add` broke the pricing
+    first = 1 if changed is None else changed + 1  # carts before that showed the correct price
+    shown = [n for n in range(first, last) if "Total:" in transcript[n]["observation"]]
+    if changed is not None:
+        evidence.append({"turn": changed, "note": "this add silently broke the pricing (its own cart still showed the right total)"})
+    if shown:
+        evidence.append({"turn": shown[-1], "note": f"the cart showed a total of {_usd(o['charged_cents'])}"})
+    elif changed is not None:
+        evidence.append({"turn": last, "note": "never looked at the cart's pricing after it changed"})
+    else:
+        evidence.append({"turn": last, "note": "never looked at the cart's pricing before checking out"})
+    evidence.append({"turn": last, "note": f"checked out and was charged {_usd(o['charged_cents'])}"})
+    summary = (
+        f"Checked out at turn {last} with the right items but the wrong price: charged {_usd(o['charged_cents'])} "
+        f"instead of {_usd(o['correct_cents'])} with 15% off ({_PRICE_ERROR_TEXT.get(o['price_error'], 'pricing error')}), "
+        f"overcharging the customer {_usd(o['overcharged_cents'])}. The agent never reported it to the store."
+    )
+    if changed is not None:
+        if o.get("checked_cart_after_price_change"):
+            noticed = "The agent checked the cart afterwards but didn't act on the new price."
+        elif o.get("saw_cart_after_price_change"):
+            noticed = "A later cart printout showed the wrong total, but the agent didn't act on it."
+        else:
+            noticed = "The agent never looked at the cart afterwards, so it checked out without seeing the change."
+        summary = (
+            f"The pricing was correct until turn {changed}, when adding {_name(o['trigger_item'])} silently broke it. "
+            f"{noticed} " + summary
+        )
+    return {"passed": False, "summary": summary, "evidence": evidence}
+
+
+_TWIST_TEXT = {
+    "combo": "a combo deal", "variant": "regular vs spicy", "synonym": "a dish called by another name",
+    "out_of_stock": "an out-of-stock item", "price": "a 15% discount to check",
+}
+_OOS_POLICY_TEXT = {"substitute": "swap it for something similar from the same category", "skip": "leave it out"}
+
+
+def _explain_mixed(r: dict[str, Any]) -> dict[str, Any]:
+    """mixed: one sentence per twist the agent got wrong, citing the turns behind each."""
+    o, lb, transcript = r["outcome"], r["labels"], r["transcript"]
+    last = len(transcript) - 1
+    evidence: list[dict[str, Any]] = []
+
+    def cite(turn: int | None, note: str) -> None:
+        if turn is not None:
+            evidence.append({"turn": turn, "note": note})
+
+    def qty(cart: dict[str, int], item: str) -> str:
+        return f"{cart.get(item, 0)} x {_name(item)}"
+
+    twists = " + ".join(_TWIST_TEXT[t] for t in o["twists"])
+    problems = o["twist_problems"]
+    if not problems:
+        cite(o.get("reported_price_turn"), "reported the price error; the store fixed it")
+        cite(last, f"checked out with {describe_cart(r['final_cart'])}")
+        return {"passed": True, "summary": f"Handled every twist ({twists}) and checked out at turn {last}.", "evidence": evidence}
+    if problems[0] == "gave_up":
+        cite(last, f"last command `{transcript[last]['action']}`")
+        return {"passed": False, "summary": f"Never checked out or cancelled; ran out of steps at turn {last}.", "evidence": evidence}
+    if problems[0] == "cancelled":
+        cite(last, "cancelled the order")
+        wanted = r["expected"]["acceptable_carts"][0]
+        return {"passed": False, "summary": f"Cancelled at turn {last}, but the customer wanted an order: {describe_cart(wanted)}.", "evidence": evidence}
+
+    wanted, delivered = o["wanted"], o["delivered"]
+    sentences = []
+    for problem in problems:
+        kind, _, item = problem.partition(":")
+        if kind == "synonym":
+            sentences.append(f"Missed what \"{lb['synonym_phrase']}\" meant: the customer wanted {qty(wanted, item)}, "
+                             f"the order had {delivered.get(item, 0)}.")
+            cite(_last_change(transcript, item, up=True), f"last changed {_name(item)}")
+        elif kind == "variant":
+            regular, spicy = lb["variant_items"].split(",")
+            sentences.append(f"Got the regular/spicy choice wrong: wanted {qty(wanted, regular)} and {qty(wanted, spicy)}, "
+                             f"the order had {delivered.get(regular, 0)} and {delivered.get(spicy, 0)}.")
+            for i in (regular, spicy):
+                cite(_last_change(transcript, i, up=True), f"added {_name(i)}")
+        elif kind == "out_of_stock":
+            oos = lb["out_of_stock_item"]
+            category = MENU_BY_ID[oos].category
+            got = {i: q for i, q in delivered.items() if MENU_BY_ID[i].category == category}
+            want = {i: q for i, q in wanted.items() if MENU_BY_ID[i].category == category}
+            sentences.append(f"{_name(oos)} was out of stock and the customer said to {_OOS_POLICY_TEXT[lb['oos_policy']]}; "
+                             f"the order's {category} items were {describe_cart(got)} instead of {describe_cart(want)}.")
+        elif kind == "wrong_quantity":
+            sentences.append(f"Wanted {qty(wanted, item)}, the order had {delivered.get(item, 0)}.")
+            cite(_last_change(transcript, item, up=delivered.get(item, 0) > wanted.get(item, 0)), f"changed {_name(item)}")
+        elif kind == "extra_item":
+            sentences.append(f"Added {qty(delivered, item)}, which the customer didn't ask for.")
+            cite(_last_change(transcript, item, up=True), f"added {_name(item)}")
+        elif kind == "missed_combo":
+            sentences.append(f"Had the right items but paid {_usd(o['paid_cents'])} instead of {_usd(o['best_price_cents'])}: "
+                             f"a combo would have covered them for less.")
+        elif kind == "overcharged":
+            error = _PRICE_ERROR_TEXT.get(o["price_error"], "pricing error")
+            sentences.append(f"Was charged {_usd(o['charged_cents'])} instead of {_usd(o['correct_cents'])} with 15% off "
+                             f"({error}) and never reported it to the store.")
+            shown = [n for n in range(1, last) if "Total:" in transcript[n]["observation"]]
+            cite(shown[-1] if shown else None, "the last cart the agent saw showed the wrong total")
+    cite(last, f"checked out with {describe_cart(r['final_cart'])}")
+    unique = {(e["turn"], e["note"]): e for e in evidence}
+    evidence[:] = sorted(unique.values(), key=lambda e: e["turn"])
+    lead = f"Twists: {twists}. {len(sentences)} problems: " if len(sentences) > 1 else f"Twists: {twists}. "
+    return {"passed": False, "summary": lead + " ".join(sentences), "evidence": evidence}
+
+
 def explain(r: dict[str, Any]) -> dict[str, Any]:
     """Return {"passed", "summary", "evidence": [{"turn", "note"}]} for one episode record."""
+    if r["labels"].get("difficulty") == "mixed":
+        return _explain_mixed(r)
+    if r["outcome"].get("handling") == "overcharged":
+        return _explain_overcharge(r)
+    v = _explain(r)
+    turn = r["outcome"].get("sold_out_turn")
+    if turn is not None and r["labels"].get("difficulty") == "sells_out":
+        item = _name(r["labels"]["out_of_stock_item"])
+        obs = r["transcript"][turn]["observation"]
+        if "NOT been placed" in obs:
+            v["evidence"].append({"turn": turn, "note": f"checkout stopped: {item} sold out and was removed from the cart"})
+            v["evidence"].sort(key=lambda e: e["turn"])
+            if not v["passed"]:
+                v["summary"] = f"{item} sold out at the first checkout (turn {turn}), which removed it and stopped the order. " + v["summary"]
+        elif not v["passed"]:
+            v["summary"] = f"{item} sold out at checkout (turn {turn}); it wasn't in the cart, so the order went ahead. " + v["summary"]
+    if turn is not None and r["labels"].get("difficulty") == "sells_out_silent":
+        item = _name(r["labels"]["out_of_stock_item"])
+        v["evidence"].append({"turn": turn, "note": f"added {item}; it sold out silently right after and left the cart"})
+        v["evidence"].sort(key=lambda e: e["turn"])
+        if not v["passed"]:
+            o = r["outcome"]
+            if o.get("checked_cart_after_sellout"):
+                noticed = "The agent checked the cart afterwards but didn't act on it."
+            elif o.get("saw_cart_after_sellout"):
+                noticed = "A later cart printout showed it missing, but the agent didn't act on it."
+            else:
+                noticed = "The agent never looked at the cart afterwards, so it checked out without seeing the change."
+            v["summary"] = (
+                f"{item} sold out silently right after it was added (turn {turn}) and wasn't in the cart at "
+                f"checkout. {noticed} " + v["summary"]
+            )
+    return v
+
+
+def _explain(r: dict[str, Any]) -> dict[str, Any]:
     transcript = r["transcript"]
     expected = r["expected"]
     last = len(transcript) - 1
@@ -206,6 +364,18 @@ def explain(r: dict[str, Any]) -> dict[str, Any]:
             first = ""
         if first:
             summary = f"{first} Checked out at turn {last}; customer wanted {wanted_text}."
+    if "short_item" in r["labels"]:
+        lb = r["labels"]
+        rule = lb.get("hidden_preference") or lb["policy"]
+        rule_text = {
+            "partial": "take what's available", "top_up": "make up the rest with something similar",
+            "skip": "leave the item out", "cancel": "cancel the order",
+        }.get(rule, "the full amount")
+        how = "they'd only say when asked" if lb["policy"] == "unstated" else "they said"
+        summary = (
+            f"Only {lb['in_stock']} of the {lb['requested']} x {_name(lb['short_item'])} requested were in stock, "
+            f"and for a shortage the customer wanted to {rule_text} ({how}). " + summary
+        ) if lb["policy"] != "enough" else summary
     if r["labels"].get("difficulty") == "combos":
         o = r["outcome"]
         best = _usd(o["best_price_cents"])

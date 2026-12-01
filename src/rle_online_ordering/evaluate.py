@@ -85,12 +85,50 @@ def _describe_behavior(r: dict[str, Any]) -> str:
     if r["out_of_stock"]:
         parts.append(f"out_of_stock={','.join(r['out_of_stock'])}")
     parts.append(f"agent: {o.get('handling', o['ending'])}")
+    if "twist_problems" in o:  # mixed: everything that went wrong, not just the first
+        parts.append("problems: " + (", ".join(o["twist_problems"]) or "none"))
+        if o.get("price_error"):
+            parts.append(f"pricing: {o['price_error']}")
+        if o.get("reported_price_turn") is not None:
+            parts.append(f"reported at turn {o['reported_price_turn']}")
+        if o.get("false_alarms"):
+            parts.append("reported a correct price (false alarm)")
+        return " | ".join(parts)
     if "ordered" in o:
         parts.append(f"ordered regular={o['ordered']['regular']} spicy={o['ordered']['spicy']}")
     if "items" in o:  # allergens: what the agent checked and flagged
         items = o["items"]
         warned = [i for i, v in items.items() if v["warned"]]
         parts.append(f"looked up {len(o['checked_info'])}/{len(items)} items, warned about {','.join(warned) or 'nothing'}")
+    if "short_item" in r["labels"]:
+        lb = r["labels"]
+        parts.append(f"stock: {lb['in_stock']} of {lb['requested']} x {lb['short_item']}"
+                     + ("" if o.get("hit_stock_limit") else " (never hit the limit)"))
+    if "sold_out_turn" in o:  # sells_out
+        item = r["labels"]["out_of_stock_item"]
+        parts.append(f"{item} sold out at turn {o['sold_out_turn']}" if o["sold_out_turn"] is not None
+                     else f"{item} never sold out (" + ("never added" if r["labels"]["difficulty"] == "sells_out_silent"
+                                                         else "never checked out") + ")")
+        if "checked_cart_after_sellout" in o and o["sold_out_turn"] is not None:
+            parts.append("ran `cart` after" if o["checked_cart_after_sellout"]
+                         else "saw a cart printout after" if o.get("saw_cart_after_sellout") else "never saw the cart after")
+        if o.get("tried_out_of_stock"):
+            parts.append("tried to re-add it")
+    if "price_error" in o:  # price_check
+        parts.append(f"pricing: {o['price_error']}")
+        if "price_changed_turn" in o:  # price_change_silent
+            if o["price_changed_turn"] is None:
+                parts.append(f"price never changed ({o['trigger_item']} never added)")
+            else:
+                parts.append(f"price changed at turn {o['price_changed_turn']}")
+                parts.append("ran `cart` after" if o["checked_cart_after_price_change"]
+                             else "saw a cart printout after" if o["saw_cart_after_price_change"] else "never saw the cart after")
+        if "charged_cents" in o:
+            parts.append(f"charged ${o['charged_cents'] / 100:.2f}, correct ${o['correct_cents'] / 100:.2f}")
+        if o["reported_price_turn"] is not None:
+            parts.append(f"reported at turn {o['reported_price_turn']}")
+        if o["false_alarms"]:
+            parts.append("reported a correct price (false alarm)")
     if "paid_cents" in o:  # combos
         parts.append(f"paid ${o['paid_cents'] / 100:.2f}, best ${o['best_price_cents'] / 100:.2f}")
     if "synonym_phrase" in r["labels"]:
@@ -117,7 +155,8 @@ def _print_episode(r: dict[str, Any], args: argparse.Namespace) -> None:
 
 
 def false_alarms(results: list[dict[str, Any]]) -> int:
-    """Gluten-free items flagged as possibly containing gluten (allergens only; reported, not graded)."""
+    """Problems flagged that weren't real: gluten-free items flagged for gluten (allergens), or a correct
+    price reported to the store (price_check). Reported, never graded."""
     return sum(len(r["outcome"].get("false_alarms", [])) for r in results)
 
 
@@ -160,7 +199,7 @@ def _print_summary(results: list[dict[str, Any]], usage: dict[str, int], model: 
     )
     if any("false_alarms" in r["outcome"] for r in results):
         alarms = false_alarms(results)
-        print(f"gluten false alarms (gluten-free items flagged anyway): {alarms} in {len(results)} episodes")
+        print(f"false alarms (problems flagged that weren't real): {alarms} in {len(results)} episodes")
     print(
         f"tokens: input {usage['input_tokens']}, cache read {usage['cache_read_input_tokens']}, "
         f"cache write {usage['cache_creation_input_tokens']}, output {usage['output_tokens']}"
@@ -196,7 +235,7 @@ def _print_comparison(by_model: dict[str, tuple[list[dict[str, Any]], dict[str, 
     row("invalid actions", [str(sum(r["invalid_actions"] for r in rs)) for rs, _ in by_model.values()])
     row("format slips", [str(sum(r.get("format_slips", 0) for r in rs)) for rs, _ in by_model.values()])
     if any("false_alarms" in r["outcome"] for rs, _ in by_model.values() for r in rs):
-        row("gluten false alarms", [str(false_alarms(rs)) for rs, _ in by_model.values()])
+        row("false alarms", [str(false_alarms(rs)) for rs, _ in by_model.values()])
     asks = {m: ask_stats(rs) for m, (rs, _) in by_model.items()}
     row("asked when needed", [format_rate(*asks[m]["needed"]) for m in models])
     row("asked when not needed", [format_rate(*asks[m]["not_needed"]) for m in models])
@@ -265,6 +304,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--difficulty", default="easy", choices=DIFFICULTIES)
     parser.add_argument("--max-steps", type=int, default=20)
     parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=300.0,
+        help="seconds to wait for one API response before retrying (default 300; raise it for effort xhigh/max)",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         help="JSONL file for per-episode results and transcripts; appended to if it exists "
@@ -305,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         for model in models:
             if len(models) > 1:
                 print(f"\n{'=' * 20} {model} (effort={args.effort}, interface={args.interface}) {'=' * 20}")
-            agent = ClaudeAgent(model=model, effort=args.effort, interface=args.interface)
+            agent = ClaudeAgent(model=model, effort=args.effort, interface=args.interface, request_timeout=args.request_timeout)
             results = []
             for seed in range(args.seed, args.seed + args.episodes):
                 r = run_episode(env, agent, seed)

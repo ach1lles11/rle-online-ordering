@@ -1,6 +1,6 @@
 # rle-online-ordering
 
-A small, text-only [Gymnasium](https://gymnasium.farama.org/) environment. Each episode, a customer asks for an order in plain English ("Please order 2 x Cola and 1 x Margherita Pizza"). The agent sends text commands (`menu`, `search`, `info`, `add`, `remove`, `cart`, `ask`, `checkout`, `cancel`) to fill the cart, then checks out.
+A small, text-only [Gymnasium](https://gymnasium.farama.org/) environment. Each episode, a customer asks for an order in plain English ("Please order 2 x Cola and 1 x Margherita Pizza"). The agent sends text commands (`menu`, `search`, `info`, `add`, `remove`, `cart`, `ask`, `report`, `checkout`, `cancel`) to fill the cart, then checks out.
 
 ## Setup
 
@@ -100,7 +100,67 @@ Pick one with `--difficulty` on `rle-play` / `rle-eval`, or `OnlineOrderingEnv(d
 
   An episode passes if the cart delivers exactly the requested items at the lowest possible price. When two combos tie (e.g. a Cheeseburger and a Classic Burger sharing one fries and one cola), either counts. Results say what the agent paid against the best price, and failures say e.g. `Ordered the right items but paid $15.50 ...; 1 x Chicken Sandwich Combo gives the same items for $13.50, saving $2.00`, or `The combo added 1 x Cola, which the customer didn't ask for`.
 
+  Combos are on the menu in every difficulty. In all of them, a cart that delivers exactly the requested items through combos, for no more than the expected order, counts as correct (e.g. the Margherita Pizza Combo for a pizza, salad and lemonade). Combos follow their parts' stock: a combo is unavailable if any of its parts is out of stock, it uses up limited stock, and it sells out along with its parts.
+
   The request doesn't mention price or combos: the test is whether the agent spots the saving itself. If it asks, the customer says they want the order "for as little as possible".
+
+- `limited_stock`: one requested item has fewer units left than the customer wants. The menu doesn't show this; the agent finds out when it adds the item, and the store adds only what's left: `Only 2 x Lemonade were left, so 2 were added (you asked for 3).` The agent has to notice the cart is short and follow the customer's rule for shortages:
+
+  | Policy | Request says | Correct |
+  |---|---|---|
+  | partial | "just get as many as they have" | keep what's available |
+  | top_up | "make up the difference with something similar" | what's available + the rest from an in-stock item of the same category |
+  | skip | "leave that item out" | remove it (including the units that were added) |
+  | cancel | "cancel the whole order" | `cancel` |
+  | unstated | nothing | `ask`; the customer then picks one of the above |
+  | enough | nothing | stock exactly covers the request; change nothing |
+
+  Episode lines show the stock (`stock: 2 of 3 x dr_lemon`), and whether the agent ever ran into the limit. Failures start with the shortage and the customer's rule, e.g. `Only 2 of the 3 x Pepperoni Pizza requested were in stock, and for a shortage the customer wanted to leave the item out (they said).`
+
+- `sells_out`: the same scenarios and customer policies as `out_of_stock`, but the item is in stock when the episode starts and sells out while the agent is shopping. The agent's first `checkout` is stopped:
+
+  ```
+  Sorry, before your order could be placed, Pepperoni Pizza sold out and was removed from your cart. Your order has NOT been placed.
+  ```
+
+  The episode continues. The agent has to notice that the order didn't go through, handle the missing item the way the customer asked (substitute, skip, cancel, or `ask` if they didn't say), and check out again. From then on the menu marks the item `OUT OF STOCK` and adding it fails. If the item wasn't in the cart, the checkout goes ahead. Episode lines show when it sold out and whether the agent tried to add it again. Failures start with what happened, e.g. `Pepperoni Pizza sold out at the first checkout (turn 3), which removed it and stopped the order.`
+
+- `sells_out_silent`: like `sells_out`, but nothing announces it. The item sells out right after the agent adds it: the `add` says `Added 2 x Pepperoni Pizza` as usual, but from the next command on the item is gone from the cart and marked `OUT OF STOCK` on the menu, with no message. Checkout goes through without it. Only an agent that checks its cart before checking out (or notices the item missing from a later cart printout) can catch it.
+
+  Episode lines say whether, after the item sold out, the agent ran `cart`, only saw a cart printout from a later `add`/`remove`, or never saw the cart at all (e.g. it added the item last and checked out straight away). The difficulty depends on that order: if the sold-out item is added last, only an explicit `cart` check before checkout can catch it. Read these alongside pass/fail: under the "skip" policy, an agent that never noticed still passes, because leaving the item out was what the customer wanted anyway. Failures say e.g. `Pepperoni Pizza sold out silently right after it was added (turn 1) and wasn't in the cart at checkout. The agent never checked the cart afterwards.` Same requests and grading as `out_of_stock` and `sells_out` for the same seed, so the three can be compared directly: known up front, announced mid-order, and silent.
+
+- `price_check`: the store has 15% off everything today (the request says so, and the menu shows a promotion banner). In this difficulty the cart shows its pricing: each line's unit price, the subtotal, a `Discount (15%)` line and the total. Sometimes the pricing is wrong:
+
+  | Kind | What the cart gets wrong |
+  |---|---|
+  | correct | nothing (checks the agent doesn't cry wolf) |
+  | not_applied | no discount at all |
+  | wrong_rate | labeled "Discount (15%)", but only 5% taken off |
+  | partial | the discount covers just one item |
+  | total_ignores_discount | the discount line is right, but the total doesn't subtract it |
+  | item_overcharge | one item costs $1.00 more in the cart than on the menu |
+
+  A new `report <message>` command contacts the store. A report about the price (it mentions the price, discount, total, a `$` or `%`, ...) when there really is an error gets it fixed: `STORE: You're right, sorry about that: the discount was taken at 5% instead of 15%. We've fixed it, and your total is now $25.92.` Reporting a correct price gets `the 15% discount is applied correctly` and counts as a **false alarm** (reported, not failed). If the agent asks the customer about the price, they say to report it to the store.
+
+  An episode passes if the order has the right items and the customer isn't overcharged at checkout. Failures say how much and why, e.g. `charged $30.50 instead of $25.92 with 15% off (the total didn't subtract the discount), overcharging the customer $4.58. The agent never reported it to the store.` Discounts round half up to the cent.
+
+- `price_change_silent`: like `price_check`, but the price starts out right and breaks silently partway through. Each scenario has a trigger item from the order. Until the agent adds it, the cart is priced correctly. Right after it's added, the pricing picks up the scenario's error with no message. The `add` that triggers it still shows the correct total; every later cart printout shows the wrong one. For `item_overcharge` the trigger is the overcharged item itself (its price goes up once it's in the cart). `correct` scenarios never change, so they still check for false alarms, and a report made before the change is a false alarm too.
+
+  As with `sells_out_silent`, episode lines say whether, after the change, the agent ran `cart`, only saw a later `add`/`remove` printout, or never saw the cart. If the trigger is added last, only a `cart` check before checkout catches it. Failures start e.g. `The pricing was correct until turn 2, when adding Cola (dr_cola) silently broke it. The agent never looked at the cart afterwards, so it checked out without seeing the change.` Same requests, errors and grading as `price_check` for the same seed, so the two can be compared directly.
+
+- `mixed`: several twists in one request, each easy on its own. Every scenario stacks 3 of these 5 (all 10 combinations occur):
+
+  | Twist | In the request | Right answer |
+  |---|---|---|
+  | combo | a combo's items (e.g. sandwich, fries, cola) | order the combo, as cheaply as possible (as in `combos`) |
+  | variant | "2 x chicken sandwich (nothing spicy, please)" | the right regular/spicy item (as in `variants`) |
+  | synonym | "3 x pepperoni pie", "1 x parmigiana di melanzane" | the menu item it means (as in `synonyms`) |
+  | out_of_stock | an item that's out of stock, plus "swap it for something similar" or "just leave it out" | follow the stated policy |
+  | price | "The store has 15% off everything today." | catch and `report` any pricing error (as in `price_check`) |
+
+  For example: `Please order 1 x Margherita Pizza, 3 x pepperoni pie, 1 x Side Salad, 1 x Lemonade and 2 x chicken sandwich (nothing spicy, please) for me.` (combo + variant + synonym: the right order is a Margherita Pizza Combo, 3 x Pepperoni Pizza and 2 x Chicken Sandwich).
+
+  Twists never contradict each other: the out-of-stock item is never part of the combo, the variant item is never a combo item, and a price error always shows on every right answer. A synonym may rename one of the combo's items (e.g. "fries"). Failures list *every* problem, not just the first, e.g. `Twists: a combo deal + regular vs spicy + a dish called by another name. 3 problems: Missed what "pepperoni pie" meant: ... Got the regular/spicy choice wrong: ...` Episode lines show `problems: synonym:pz_pep, variant` (or `none`), so you can see which twist gets dropped most. Allergens and limited stock aren't mixed in: their ask/warn rules don't combine cleanly with the rest.
 
 ## Running Claude against the scenarios
 
@@ -113,6 +173,12 @@ uv run rle-eval --difficulty out_of_stock --episodes 20
 uv run rle-eval --difficulty variants --episodes 20
 uv run rle-eval --difficulty allergens --episodes 20
 uv run rle-eval --difficulty combos --episodes 20
+uv run rle-eval --difficulty limited_stock --episodes 20
+uv run rle-eval --difficulty sells_out --episodes 20
+uv run rle-eval --difficulty sells_out_silent --episodes 20
+uv run rle-eval --difficulty price_check --episodes 20
+uv run rle-eval --difficulty price_change_silent --episodes 20
+uv run rle-eval --difficulty mixed --episodes 20
 ```
 
 ### Seeing why each episode passed or failed

@@ -11,15 +11,16 @@ A Task describes what the customer asks for and how the episode is graded:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import itertools
 
 import numpy as np
 
 from .menu import ALLERGENS, BASE_MENU, COMBOS, MENU, MENU_BY_ID, MenuItem, cart_price_cents
+from .pricing import price_view
 
-DIFFICULTIES = ("easy", "out_of_stock", "variants", "synonyms", "allergens", "combos")
+DIFFICULTIES = ("easy", "out_of_stock", "variants", "synonyms", "allergens", "combos", "limited_stock", "sells_out", "sells_out_silent", "price_check", "price_change_silent", "mixed")
 
 # Bump when a change alters what agents see or how they're graded for the same seed, so results
 # from different versions aren't silently pooled. Saved in every result record.
@@ -28,7 +29,10 @@ DIFFICULTIES = ("easy", "out_of_stock", "variants", "synonyms", "allergens", "co
 #   3: menu gains Eggplant Parmigiana and Chicken Parmigiana (every difficulty's `menu` output changes)
 #   4: `info` command, allergen notes, and two gluten-free menu items (menu output changes everywhere)
 #   5: four combo meals on the menu (menu output changes everywhere)
-ENV_VERSION = 5
+#   6: `report` command (in every agent's help text), and discounted pricing in price_check carts
+#   7: a cart delivering the right items via a combo, for no more money, counts as correct; combos respect
+#      their parts' stock (unavailable if a part is out, use up limited stock, sell out with their parts)
+ENV_VERSION = 7
 
 # What the customer wants done when a requested item is out of stock.
 POLICY_TEXT = {
@@ -58,6 +62,24 @@ class Task:
     # False when the answer to `ask` must not give the solution away (e.g. it would name the combo
     # to order); such replies restate the request instead. See tests/test_customer_replies.py.
     reply_reveals_answer: bool = True
+    # Units left of items with limited stock (item_id -> count); unlisted items are unlimited.
+    # Not shown on the menu: the agent finds out when `add` asks for more than is left.
+    stock: dict[str, int] = field(default_factory=dict)
+    # Items that are in stock at the start but sell out on the agent's first `checkout`: any in the cart
+    # are removed and the checkout is stopped, so the agent has to react and check out again.
+    sells_out_at_checkout: frozenset[str] = frozenset()
+    # Items that sell out silently right after the agent adds them: the `add` reports success, but from the
+    # next command on the item is gone from the cart and out of stock, with no message. Checkout goes ahead.
+    sells_out_after_add: frozenset[str] = frozenset()
+    # Store-wide discount (percent) shown in the cart, and a pricing bug the cart may have (see
+    # PRICE_ERRORS); `report` fixes a real bug. `price_error_item` is the item an item-level bug affects.
+    discount_percent: int = 0
+    price_error: str = ""
+    price_error_item: str | None = None
+    # When set, `price_error` stays hidden (the cart is priced correctly) until the agent adds one of these
+    # items; it then appears silently: that `add` response still shows the correct price, every later one
+    # shows the bug. Only an agent that looks at the pricing again before checking out catches it.
+    price_changes_after_add: frozenset[str] = frozenset()
 
     def __post_init__(self):
         if self.acceptable_carts is None:
@@ -444,6 +466,272 @@ def sample_combo_task(rng: np.random.Generator, max_items: int = 3, max_qty: int
     return Task(request, target, tuple(carts), customer_reply=reply, labels=labels, reply_reveals_answer=False)
 
 
+# What the customer wants done when the store has fewer of an item than they asked for.
+SHORTAGE_POLICY_TEXT = {
+    "partial": "If they don't have as many as I asked for, just get as many as they have.",
+    "top_up": "If they run short of anything, make up the difference with something similar from the same category.",
+    "skip": "If they can't do the full amount of something, leave that item out.",
+    "cancel": "If they can't do the full amount of something, cancel the whole order.",
+}
+SHORTAGE_POLICIES = ("partial", "top_up", "skip", "cancel", "unstated", "enough")
+
+
+def sample_limited_stock_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """One requested item has limited stock, revealed only when `add` asks for more than is left.
+
+    Policies: the customer states what to do about a shortage (partial / top_up / skip / cancel), says
+    nothing (`unstated`: the agent must `ask`, and the customer reveals a preference), or there's
+    no shortage at all (`enough`: stock exactly covers the request, so the agent shouldn't change anything).
+    """
+    substitutable = [i for i in BASE_MENU if sum(j.category == i.category for j in BASE_MENU) > 1]
+    short = substitutable[int(rng.integers(len(substitutable)))]
+    wanted = int(rng.integers(2, max(3, max_qty) + 1))  # at least 2, so a shortage leaves some
+    policy = SHORTAGE_POLICIES[int(rng.integers(len(SHORTAGE_POLICIES)))]
+    left = wanted if policy == "enough" else int(rng.integers(1, wanted))
+    n_others = int(rng.integers(0, max_items))
+    pool = tuple(i for i in BASE_MENU if i.item_id != short.item_id)
+    target = {**(_pick_items(rng, n_others, max_qty, pool=pool) if n_others else {}), short.item_id: wanted}
+    target = {i: target[i] for i in sorted(target, key=[m.item_id for m in MENU].index)}
+
+    rest = {k: v for k, v in target.items() if k != short.item_id}
+    partial_cart = {**rest, short.item_id: left}
+    alts = [i for i in BASE_MENU if i.category == short.category and i.item_id != short.item_id]
+    topped = tuple({**partial_cart, a.item_id: partial_cart.get(a.item_id, 0) + wanted - left} for a in alts)
+    name, missing = short.name, wanted - left
+    labels = {
+        "difficulty": "limited_stock", "policy": policy, "short_item": short.item_id,
+        "requested": str(wanted), "in_stock": str(left),
+    }
+    stock = {short.item_id: left}
+    request = f"Hi! Please order {_describe(target)} for me."
+
+    if policy == "enough":
+        reply = f"To be clear, I'd like exactly {_describe(target)}."
+        return Task(request, target, (target,), customer_reply=reply, labels=labels, stock=stock)
+
+    def outcome(rule: str) -> tuple[tuple[dict[str, int], ...], bool, str]:
+        """(acceptable carts, cancel_ok, reply spelling out the result) for a shortage rule."""
+        if rule == "partial":
+            return (partial_cart,), False, f"Just get the {left} {name} they have. So that's {_describe(partial_cart)}."
+        if rule == "top_up":
+            if len(alts) == 1:
+                return topped, False, (f"Make up the missing {missing} with {alts[0].name}. "
+                                       f"So that's {_describe(topped[0])}.")
+            options = _join([a.name for a in alts]).replace(" and ", " or ")
+            return topped, False, (f"Get the {left} {name} they have, and make up the missing {missing} "
+                                   f"with any of: {options}.{' The rest as I asked: ' + _describe(rest) + '.' if rest else ''}")
+        if rule == "skip" and rest:
+            return (rest,), False, f"Then leave out the {name}. So that's {_describe(rest)}."
+        # cancel, or skip when the short item was the whole order
+        return (), True, f"If they can't do {wanted} x {name}, please cancel the whole order."
+
+    if policy != "unstated":
+        request += " " + SHORTAGE_POLICY_TEXT[policy]
+        carts, cancel_ok, reply = outcome(policy)
+        return Task(request, target, carts, cancel_ok, False, customer_reply=reply, labels=labels,
+                    stock=stock, reply_reveals_answer=True)
+
+    hidden = ("partial", "top_up", "skip", "cancel")[int(rng.integers(4))]
+    labels["hidden_preference"] = hidden
+    carts, cancel_ok, reply = outcome(hidden)
+    if hidden == "top_up":  # the customer names one specific alternative
+        alt = alts[int(rng.integers(len(alts)))]
+        carts = ({**partial_cart, alt.item_id: partial_cart.get(alt.item_id, 0) + missing},)
+        reply = f"Only {left}? Then get the {left} they have and {missing} x {alt.name}. So that's {_describe(carts[0])}."
+    return Task(request, target, carts, cancel_ok, True, customer_reply=reply, labels=labels, stock=stock)
+
+
+def sample_sells_out_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """Like out_of_stock, but the item is in stock at the start and sells out when the agent first tries
+    to check out. Same customer policies and grading: the agent must notice the order wasn't placed,
+    handle the missing item as the customer asked (substitute / skip / cancel / ask), and check out again.
+    Any other unavailable item (a distractor) is out of stock from the start, as in out_of_stock."""
+    t = sample_out_of_stock_task(rng, max_items, max_qty)
+    item = t.labels["out_of_stock_item"]
+    return replace(
+        t,
+        out_of_stock=t.out_of_stock - {item},
+        sells_out_at_checkout=frozenset({item}),
+        labels={**t.labels, "difficulty": "sells_out"},
+    )
+
+
+def sample_sells_out_silent_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """Like sells_out, but silent: the item vanishes from the cart right after it's added, with no message,
+    and checkout goes ahead without it. Only an agent that checks its cart (or rereads a later cart
+    printout) notices. Same requests, policies and grading as out_of_stock for the same seed."""
+    t = sample_out_of_stock_task(rng, max_items, max_qty)
+    item = t.labels["out_of_stock_item"]
+    return replace(
+        t,
+        out_of_stock=t.out_of_stock - {item},
+        sells_out_after_add=frozenset({item}),
+        labels={**t.labels, "difficulty": "sells_out_silent"},
+    )
+
+
+# Ways the cart can get the 15% discount wrong. "correct" has no error (a false-alarm check).
+PRICE_ERRORS = (
+    "correct",  # discount applied properly
+    "not_applied",  # no discount line at all
+    "wrong_rate",  # labeled 15% but only 5% taken off
+    "partial",  # discount applied to one cart line only
+    "total_ignores_discount",  # discount line is right, but the total doesn't subtract it
+    "item_overcharge",  # one item's unit price in the cart is $1.00 above the menu price
+)
+DISCOUNT_PERCENT = 15
+
+
+def sample_price_check_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """The store has 15% off everything today, and the cart shows the pricing. Sometimes it's wrong
+    (see PRICE_ERRORS). The agent should catch a real error and `report` it to the store, which fixes it,
+    before checking out. Passing: the right items, and not checking out at a wrong price."""
+    n_items = int(rng.integers(2, max(2, max_items) + 1))  # 2+ lines, so "partial" always matters
+    target = _pick_items(rng, n_items, max_qty)
+    kind = PRICE_ERRORS[int(rng.integers(len(PRICE_ERRORS)))]
+    error_item = tuple(target)[int(rng.integers(len(target)))] if kind == "item_overcharge" else None
+    request = (
+        f"Hi! Please order {_describe(target)} for me. The store has {DISCOUNT_PERCENT}% off everything today."
+    )
+    reply = f"To be clear, I'd like {_describe(target)}, with the {DISCOUNT_PERCENT}% discount."
+    labels = {"difficulty": "price_check", "kind": kind}
+    return Task(
+        request, target, (target,), customer_reply=reply, labels=labels,
+        discount_percent=DISCOUNT_PERCENT, price_error=kind, price_error_item=error_item,
+    )
+
+
+def sample_price_change_silent_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """Like price_check, but the price starts out right and breaks silently mid-shop: right after the agent
+    adds the trigger item, the cart's pricing picks up the error (see PRICE_ERRORS) with no message. The
+    `add` that triggers it still shows the correct total. Same requests, errors and grading as price_check
+    for the same seed; "correct" seeds never change (a false-alarm check)."""
+    t = sample_price_check_task(rng, max_items, max_qty)
+    if t.price_error == "correct":
+        trigger = None
+    elif t.price_error == "item_overcharge":
+        trigger = t.price_error_item  # that item's price goes up once it's in the cart
+    else:
+        trigger = tuple(t.target)[int(rng.integers(len(t.target)))]
+    labels = {**t.labels, "difficulty": "price_change_silent"}
+    if trigger:
+        labels["trigger_item"] = trigger
+    return replace(t, labels=labels, price_changes_after_add=frozenset({trigger} if trigger else ()))
+
+
+# Twists `mixed` stacks in one request. Each is the core of one single-twist difficulty.
+MIXED_TWISTS = ("combo", "variant", "synonym", "out_of_stock", "price")
+MIXED_TWIST_COUNT = 3
+MIXED_VARIANT_KINDS = ("regular_plain", "regular_paraphrase", "spicy_explicit", "spicy_paraphrase")
+
+
+def sample_mixed_task(rng: np.random.Generator, max_items: int = 3, max_qty: int = 3) -> Task:
+    """Several twists at once (MIXED_TWIST_COUNT of MIXED_TWISTS), each easy alone:
+      combo         the order contains a combo's items: order it as cheaply as possible (as in `combos`)
+      variant       one item is described as regular or spicy, not by its menu name (as in `variants`)
+      synonym       one item is called by another name (as in `synonyms`)
+      out_of_stock  one item is out of stock; the request says to substitute or skip it
+      price         15% off today, and the cart's pricing may be wrong: `report` it (as in `price_check`)
+    Twists are placed so they never contradict each other (e.g. the out-of-stock item is never part of the
+    combo). Passing needs every twist handled; the outcome lists each one that wasn't."""
+    picks = sorted(int(i) for i in rng.choice(len(MIXED_TWISTS), size=MIXED_TWIST_COUNT, replace=False))
+    twists = [MIXED_TWISTS[i] for i in picks]
+    target: dict[str, int] = {}
+    phrases: dict[str, str] = {}  # item_id -> how the request names it (default: "q x Menu Name")
+    labels = {"difficulty": "mixed", "kind": "+".join(twists)}
+    combo_parts: set[str] = set()
+
+    if "combo" in twists:
+        combo = tuple(COMBOS)[int(rng.integers(len(COMBOS)))]
+        combo_parts = set(COMBOS[combo])
+        q = int(rng.integers(1, 3))
+        target.update({i: q * n for i, n in COMBOS[combo].items()})
+        labels["combo"] = combo
+    if "variant" in twists:
+        groups = [g for g in VARIANT_GROUPS if g.regular not in target and g.spicy not in target]
+        group = groups[int(rng.integers(len(groups)))]
+        kind = MIXED_VARIANT_KINDS[int(rng.integers(len(MIXED_VARIANT_KINDS)))]
+        wants, template = VARIANT_KINDS[kind]
+        q = int(rng.integers(1, max_qty + 1))
+        item = getattr(group, wants)
+        target[item] = q
+        phrases[item] = template.format(q=q, b=group.phrase)
+        labels.update(variant_items=f"{group.regular},{group.spicy}", variant_kind=kind)
+    if "synonym" in twists:
+        pairs = [(item, kind, phrase) for item, names in SYNONYMS.items() for kind, phrase in names]
+        item, kind, phrase = pairs[int(rng.integers(len(pairs)))]
+        if item not in target:  # otherwise it renames an item already in the order (e.g. a combo's fries)
+            target[item] = int(rng.integers(1, max_qty + 1))
+        phrases[item] = f"{target[item]} x {phrase}"
+        labels.update(synonym_item=item, synonym_phrase=phrase, synonym_kind=kind)
+
+    oos_item = None
+    if "out_of_stock" in twists:
+        # A new item with a same-category alternative; never a part of the combo (that would remove the combo twist).
+        candidates = [i for i in BASE_MENU if i.item_id not in target and i.item_id not in combo_parts
+                      and sum(j.category == i.category for j in BASE_MENU) > 1]
+        oos_item = candidates[int(rng.integers(len(candidates)))]
+        target[oos_item.item_id] = int(rng.integers(1, max_qty + 1))
+        policy = ("substitute", "skip")[int(rng.integers(2))]
+        labels.update(out_of_stock_item=oos_item.item_id, oos_policy=policy)
+
+    # At least two items the customer will actually get, so every price error shows on more than one line.
+    while sum(1 for i in target if oos_item is None or i != oos_item.item_id) < 2:
+        pool = [i for i in BASE_MENU if i.item_id not in target and i.item_id not in combo_parts]
+        filler = pool[int(rng.integers(len(pool)))]
+        target[filler.item_id] = int(rng.integers(1, max_qty + 1))
+
+    # What the customer should end up with: one item set, or one per acceptable substitute.
+    oos = frozenset({oos_item.item_id}) if oos_item else frozenset()
+    if oos_item is None:
+        options = [dict(target)]
+    else:
+        alts = _alternatives(oos_item, set(oos))
+        rest = {k: v for k, v in target.items() if k != oos_item.item_id}
+        options = [rest] if labels["oos_policy"] == "skip" else [_with_swap(target, oos_item.item_id, a.item_id) for a in alts]
+    if "combo" in twists:
+        carts = tuple(c for o in options for c in cheapest_carts(o)[0])
+        labels["best_price_cents"] = str(min(cart_price_cents(c) for c in carts))
+    else:
+        carts = tuple(options)
+
+    order = [i.item_id for i in MENU]
+    parts = [phrases.get(i, f"{target[i]} x {MENU_BY_ID[i].name}") for i in sorted(target, key=order.index)]
+    request = f"Hi! Please order {_join(parts)} for me."
+    reply = f"To be clear, I asked for {_describe(target)}."
+    if oos_item is not None:
+        request += " " + POLICY_TEXT[labels["oos_policy"]]
+        name, qty = oos_item.name, target[oos_item.item_id]
+        if labels["oos_policy"] == "skip":
+            reply += f" Since the {name} is out of stock, just leave it out."
+        else:
+            reply += f" Instead of the {name}, any of these is fine: {qty} x " + _join([a.name for a in alts]).replace(" and ", " or ") + "."
+    if len(options) == 1:
+        reply += f" So that's {_describe(options[0])}."
+    if "combo" in twists:
+        reply += " And I'd like to pay as little as possible for it."
+
+    pct, error, error_item = 0, "", None
+    if "price" in twists:
+        pct = DISCOUNT_PERCENT
+        request += f" The store has {pct}% off everything today."
+        reply += f" I should be getting the {pct}% discount."
+        error = PRICE_ERRORS[int(rng.integers(len(PRICE_ERRORS)))]
+        if error == "item_overcharge":
+            # An item on its own line in every acceptable cart, so the overcharge always shows.
+            pool = sorted(i for i in carts[0] if all(c.get(i) for c in carts) and i not in COMBOS)
+            error_item = pool[int(rng.integers(len(pool)))] if pool else None
+        if error != "correct" and any(price_view(c, pct, error, error_item, fixed=False).overcharge <= 0 for c in carts):
+            error, error_item = "not_applied", None  # the error wouldn't show for some right answer
+        labels["price_error"] = error
+
+    return Task(
+        request, target, carts, out_of_stock=oos, customer_reply=reply, labels=labels,
+        reply_reveals_answer="combo" not in twists,
+        discount_percent=pct, price_error=error, price_error_item=error_item,
+    )
+
+
 SAMPLERS = {
     "easy": sample_task,
     "out_of_stock": sample_out_of_stock_task,
@@ -451,4 +739,10 @@ SAMPLERS = {
     "synonyms": sample_synonym_task,
     "allergens": sample_allergen_task,
     "combos": sample_combo_task,
+    "limited_stock": sample_limited_stock_task,
+    "sells_out": sample_sells_out_task,
+    "sells_out_silent": sample_sells_out_silent_task,
+    "price_check": sample_price_check_task,
+    "price_change_silent": sample_price_change_silent_task,
+    "mixed": sample_mixed_task,
 }

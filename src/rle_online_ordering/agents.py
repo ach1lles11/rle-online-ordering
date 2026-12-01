@@ -103,13 +103,22 @@ class ClaudeAgent:
     command arrived cleanly (a tool call in tool mode; exactly one bare command line in text mode).
     """
 
-    def __init__(self, model: str = "claude-opus-5-5", effort: str = "medium", client: Any = None, interface: str = "tool"):
+    def __init__(
+        self,
+        model: str = "claude-opus-5-5",
+        effort: str = "medium",
+        client: Any = None,
+        interface: str = "tool",
+        request_timeout: float = 300.0,
+    ):
         if interface not in INTERFACES:
             raise ValueError(f"Unknown interface {interface!r}; choose from {INTERFACES}")
         if client is None:
             import anthropic  # optional dependency: `uv sync --extra agent`
 
-            client = anthropic.Anthropic()
+            # The SDK's default timeout is 10 minutes per attempt, so one stalled request could hold up
+            # a run for half an hour. Timed-out requests are retried (max_retries).
+            client = anthropic.Anthropic(timeout=request_timeout, max_retries=3)
         self.client = client
         self.model = model
         self.effort = effort
