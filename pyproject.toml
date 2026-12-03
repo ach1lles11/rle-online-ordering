@@ -10,6 +10,7 @@ dependencies = ["gymnasium>=1.0"]
 rle-play = "rle_online_ordering.play:main"
 rle-eval = "rle_online_ordering.evaluate:main"
 rle-report = "rle_online_ordering.report:main"
+rle-results = "rle_online_ordering.results:main"
 
 [project.optional-dependencies]
 agent = [

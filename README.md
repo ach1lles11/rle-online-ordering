@@ -179,7 +179,11 @@ uv run rle-eval --difficulty sells_out_silent --episodes 20
 uv run rle-eval --difficulty price_check --episodes 20
 uv run rle-eval --difficulty price_change_silent --episodes 20
 uv run rle-eval --difficulty mixed --episodes 20
+uv run rle-eval --difficulty all --models opus,sonnet,haiku --episodes 20   # every difficulty, one file
+uv run rle-eval --difficulty combos,mixed --episodes 20                     # a chosen few
 ```
+
+`--difficulty all` runs every difficulty on the same seeds, one after another. It prints each one's usual results (and model comparison), then an overall table with a column per difficulty, and saves everything to one `results-all-<timestamp>.jsonl` (`results-multi-...` for a list). Cost adds up quickly: 12 difficulties x 20 seeds x 3 models is 720 episodes, very roughly $10-15, mostly Opus. Try `--episodes 2 --models haiku` first.
 
 ### Seeing why each episode passed or failed
 
@@ -223,6 +227,27 @@ Prints one row per model (and effort level), combining every saved run and diffi
 Each result records the environment version (`ENV_VERSION` in `tasks.py`), which changes whenever scenarios or grading change for the same seed. If your saved results span versions, the report warns you; use `--env-version N` to report just one. Version 2 made the customer's replies to `ask` name the exact menu items, so results saved before it aren't directly comparable.
 
 Combining runs makes the intervals narrower and the weighted score steadier: a scenario's difficulty is pooled over every model that has ever run it, so run models on the same seeds for the fairest comparison. The report warns when models ran different scenarios. Runs saved before per-episode token usage was recorded have no cost; costs that cover only some episodes are marked `*`.
+
+### Every pass/fail, scenario by scenario
+
+```sh
+uv run rle-results                               # every saved scenario, a PASS/FAIL column per model
+uv run rle-results --failures --why              # only scenarios some model failed, and why each failed
+uv run rle-results --difficulty mixed,combos     # some difficulties
+uv run rle-results --models opus,haiku           # some models
+uv run rle-results --csv grid.csv                # also save the table as CSV
+```
+
+```
+difficulty  seed  scenario                haiku  opus  sonnet
+----------  ----  ----------------------  -----  ----  ------
+mixed       2     combo+variant+synonym   FAIL   PASS  PASS
+mixed       3     combo+synonym+price     FAIL   PASS  FAIL
+----------  ----  ----------------------  -----  ----  ------
+total                                     ...
+```
+
+Where `rle-report` gives one row per model, `rle-results` gives one row per scenario (difficulty + seed), so you can see exactly where models disagree. A scenario a model ran more than once shows its pass count (e.g. `2/3`); `-` means that model didn't run it. Columns are named by model, plus effort or interface when those differ between runs. `--why` lists each failure's verdict summary under the table; for the full turn-by-turn trace, rerun that seed with `rle-eval --seed N --episodes 1 --explain`.
 
 ### Comparing models
 

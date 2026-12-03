@@ -301,7 +301,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=INTERFACES,
         help="how the agent sends commands: a send_command tool (default) or plain-text replies",
     )
-    parser.add_argument("--difficulty", default="easy", choices=DIFFICULTIES)
+    parser.add_argument(
+        "--difficulty",
+        default="easy",
+        type=_parse_difficulties,
+        help=f"one of {', '.join(DIFFICULTIES)}; a comma-separated list; or `all` to run every difficulty "
+        "(same seeds in each) and finish with an overall table",
+    )
     parser.add_argument("--max-steps", type=int, default=20)
     parser.add_argument(
         "--request-timeout",
@@ -338,36 +344,63 @@ def main(argv: list[str] | None = None) -> int:
         # An empty value (the .env template) would shadow other credentials, e.g. `ant auth login`.
         os.environ.pop("ANTHROPIC_API_KEY", None)
 
-    env = OnlineOrderingEnv(max_steps=args.max_steps, difficulty=args.difficulty)
-    by_model: dict[str, tuple[list[dict[str, Any]], dict[str, int]]] = {}
+    difficulties = args.difficulty
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = None if args.no_save else (args.out or Path(f"results-{args.difficulty}-{run_id}.jsonl"))
+    label = difficulties[0] if len(difficulties) == 1 else ("all" if difficulties == list(DIFFICULTIES) else "multi")
+    out_path = None if args.no_save else (args.out or Path(f"results-{label}-{run_id}.jsonl"))
     # Append, never overwrite: saved runs are what rle-report aggregates, and each one cost money.
     out = out_path.open("a", encoding="utf-8") if out_path else None
     if out_path:
         print(f"saving results to {out_path}")
+    everything: list[dict[str, Any]] = []
     try:
-        for model in models:
-            if len(models) > 1:
-                print(f"\n{'=' * 20} {model} (effort={args.effort}, interface={args.interface}) {'=' * 20}")
-            agent = ClaudeAgent(model=model, effort=args.effort, interface=args.interface, request_timeout=args.request_timeout)
-            results = []
-            for seed in range(args.seed, args.seed + args.episodes):
-                r = run_episode(env, agent, seed)
-                r = {"run_id": run_id, "model": model, "effort": args.effort, "interface": args.interface, **r}
-                results.append(r)
-                if out:
-                    out.write(json.dumps(r) + "\n")
-                    out.flush()
-                _print_episode(r, args)
-            _print_summary(results, agent.usage, model)
-            by_model[model] = (results, dict(agent.usage))
+        for difficulty in difficulties:
+            if len(difficulties) > 1:
+                print(f"\n{'#' * 24} difficulty: {difficulty} {'#' * 24}")
+            env = OnlineOrderingEnv(max_steps=args.max_steps, difficulty=difficulty)
+            by_model: dict[str, tuple[list[dict[str, Any]], dict[str, int]]] = {}
+            for model in models:
+                if len(models) > 1:
+                    print(f"\n{'=' * 20} {model} (effort={args.effort}, interface={args.interface}) {'=' * 20}")
+                agent = ClaudeAgent(model=model, effort=args.effort, interface=args.interface, request_timeout=args.request_timeout)
+                results = []
+                for seed in range(args.seed, args.seed + args.episodes):
+                    r = run_episode(env, agent, seed)
+                    r = {"run_id": run_id, "model": model, "effort": args.effort, "interface": args.interface, **r}
+                    results.append(r)
+                    if out:
+                        out.write(json.dumps(r) + "\n")
+                        out.flush()
+                    _print_episode(r, args)
+                _print_summary(results, agent.usage, model)
+                by_model[model] = (results, dict(agent.usage))
+                everything.extend(results)
+            if len(by_model) > 1:
+                _print_comparison(by_model)
     finally:
         if out:
             out.close()
-    if len(by_model) > 1:
-        _print_comparison(by_model)
+    if len(difficulties) > 1:
+        from .report import build_rows, print_table
+
+        print(f"\n{'#' * 24} overall: {len(difficulties)} difficulties x {args.episodes} seeds {'#' * 24}")
+        print_table(build_rows([{**r, "_file": str(out_path)} for r in everything]))
+        if out_path:
+            print(f"\nsaved to {out_path}; `uv run rle-report` combines it with your other runs.")
     return 0
+
+
+def _parse_difficulties(value: str) -> list[str]:
+    """`all`, one difficulty, or a comma-separated list (for --difficulty)."""
+    if value.strip() == "all":
+        return list(DIFFICULTIES)
+    names = [v.strip() for v in value.split(",") if v.strip()]
+    unknown = [n for n in names if n not in DIFFICULTIES]
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(
+            f"unknown difficulty {', '.join(unknown) or repr(value)}; choose from all, {', '.join(DIFFICULTIES)}"
+        )
+    return names
 
 
 if __name__ == "__main__":

@@ -72,6 +72,40 @@ def test_compares_models_on_same_seeds(monkeypatch, capsys, tmp_path):
     assert all(r["success"] for r in rows[:3]) and not any(r["success"] for r in rows[3:])
 
 
+def test_difficulty_all_runs_every_difficulty_into_one_file(monkeypatch, capsys, tmp_path):
+    import json
+
+    import pytest
+
+    from rle_online_ordering import agents, evaluate
+    from rle_online_ordering.tasks import DIFFICULTIES
+
+    class Fake(ClaudeAgent):
+        def __init__(self, model, effort, **_):
+            super().__init__(model=model, effort=effort, client=FakeClient([]), **_)
+
+        def act(self, observation):
+            return "cancel"
+
+    monkeypatch.setattr(agents, "ClaudeAgent", Fake)
+    monkeypatch.chdir(tmp_path)
+    evaluate.main(["--difficulty", "all", "--models", "opus,haiku", "--episodes", "2"])
+    (saved,) = tmp_path.glob("results-all-*.jsonl")
+    rows = [json.loads(line) for line in saved.read_text().splitlines()]
+    assert len(rows) == len(DIFFICULTIES) * 2 * 2
+    assert {r["labels"]["difficulty"] for r in rows} == set(DIFFICULTIES)
+    printed = capsys.readouterr().out
+    assert f"overall: {len(DIFFICULTIES)} difficulties x 2 seeds" in printed
+    assert "claude-opus-5-5" in printed.split("overall:")[1] and "claude-haiku-5-5" in printed.split("overall:")[1]
+
+    evaluate.main(["--difficulty", "combos,mixed", "--episodes", "1"])
+    (multi,) = tmp_path.glob("results-multi-*.jsonl")
+    assert [json.loads(line)["labels"]["difficulty"] for line in multi.read_text().splitlines()] == ["combos", "mixed"]
+
+    with pytest.raises(SystemExit):
+        evaluate.main(["--difficulty", "combos,nope", "--no-save"])
+
+
 def _fake_result(requires_ask, asked):
     return {"expected": {"requires_ask": requires_ask}, "outcome": {"asked_customer": asked}}
 
